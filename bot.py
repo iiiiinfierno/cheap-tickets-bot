@@ -102,10 +102,11 @@ MONTHS_GEN = ["января", "февраля", "марта", "апреля", "�
 BTN_ADD = "➕ Новая подписка"
 BTN_LIST = "📋 Мои подписки"
 BTN_CHECK = "🔎 Проверить сейчас"
+BTN_REPORT = "📊 Отчёты"
 BTN_CANCEL = "❌ Отмена"
 
 MAIN_MENU = {
-    "keyboard": [[{"text": BTN_ADD}], [{"text": BTN_LIST}, {"text": BTN_CHECK}]],
+    "keyboard": [[{"text": BTN_ADD}], [{"text": BTN_LIST}, {"text": BTN_CHECK}], [{"text": BTN_REPORT}]],
     "resize_keyboard": True,
 }
 
@@ -452,6 +453,51 @@ def pax_label(n):
     return f"{n} {plural(n, 'пассажир', 'пассажира', 'пассажиров')}"
 
 
+def compare_links(sub, ticket):
+    """Ссылки на тот же поиск на других сайтах (цены там бот не знает — только открывает поиск)."""
+    o, d = ticket.get("_origin", ""), ticket.get("_dest", "")
+    dep = (ticket.get("departure_at") or "")[:10]
+    ret = (ticket.get("return_at") or "")[:10] if sub["return_month"] else ""
+    if not (o and d and len(dep) == 10):
+        return []
+    pax, cur = sub_pax(sub), sub_cur(sub).upper()
+    q = urllib.parse.quote
+    links = []
+    # Trip.com
+    trip = (f"https://www.trip.com/flights/showfarefirst?dcity={o.lower()}&acity={d.lower()}&ddate={dep}"
+            f"&triptype={'rt' if ret else 'ow'}&class=y&quantity={pax}&locale=ru-RU&curr={cur}")
+    if ret:
+        trip += f"&rdate={ret}"
+    links.append(("Trip.com", trip))
+    # Яндекс: поиск Яндекса показывает блок цен Яндекс Путешествий
+    names_o = city_names(sub, "origin").get(o, o).split(" (")[0]
+    names_d = city_names(sub, "dest").get(d, d).split(" (")[0]
+    when = day_label(dep)
+    text = f"авиабилеты {names_o} {names_d} {when}" + (f" обратно {day_label(ret)}" if ret else "")
+    links.append(("Яндекс Путешествия", "https://yandex.ru/search/?text=" + q(text)))
+    # Skyscanner
+    yymmdd = lambda iso: iso[2:4] + iso[5:7] + iso[8:10]
+    sky = f"https://www.skyscanner.net/transport/flights/{o.lower()}/{d.lower()}/{yymmdd(dep)}/"
+    if ret:
+        sky += f"{yymmdd(ret)}/"
+    sky += f"?adultsv2={pax}&cabinclass=economy&rtn={1 if ret else 0}"
+    if sub["direct"]:
+        sky += "&preferdirects=true"
+    links.append(("Skyscanner", sky))
+    # Google Flights
+    gq = f"Flights from {o} to {d} on {dep}" + (f" through {ret}" if ret else " one way")
+    gq += f" for {pax} adult{'s' if pax > 1 else ''}" + (" nonstop" if sub["direct"] else "")
+    links.append(("Google Flights", "https://www.google.com/travel/flights?q=" + q(gq) + f"&curr={cur}"))
+    return links
+
+
+def ticket_keyboard(sub, ticket):
+    rows = [[("🛒 Купить на Aviasales", buy_link(ticket, sub_pax(sub)))]]
+    other = [(f"🔎 {name}", url) for name, url in compare_links(sub, ticket)]
+    rows += [other[i:i + 2] for i in range(0, len(other), 2)]
+    return inline(rows)
+
+
 def buy_link(ticket, pax=1):
     link = ticket.get("link") or ""
     if not link.startswith("/"):
@@ -491,6 +537,12 @@ def init_db():
         cols = [r[1] for r in conn.execute("PRAGMA table_info(subs)")]
         if "flex" not in cols:
             conn.execute("ALTER TABLE subs ADD COLUMN flex INTEGER NOT NULL DEFAULT 0")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                chat_id INTEGER PRIMARY KEY,
+                report TEXT NOT NULL DEFAULT 'daily',
+                last_daily TEXT
+            )""")
         if "passengers" not in cols:
             conn.execute("ALTER TABLE subs ADD COLUMN passengers INTEGER NOT NULL DEFAULT 1")
         if "currency" not in cols:
@@ -519,11 +571,13 @@ def process_sub(conn, sub, verbose=False):
     """Проверяет одну подписку. Шлёт уведомление, если цена ниже лимита.
     verbose=True — ещё и сообщает текущую цену, даже если она выше лимита."""
     chat_id = sub["chat_id"]
+    short = short_label(sub)
+    cur = sub_cur(sub)
 
     if is_past(sub["month"], sub_flex(sub)):
         conn.execute("DELETE FROM subs WHERE id = ?", (sub["id"],))
         send(chat_id, "🗂 Подписка завершена: дата вылета уже прошла.\n\n" + route_label(sub))
-        return
+        return None
 
     try:
         offers = route_offers(sub)
@@ -531,16 +585,18 @@ def process_sub(conn, sub, verbose=False):
         log.warning("Ошибка цены для подписки %s: %s", sub["id"], e)
         if verbose:
             send(chat_id, "⚠️ Не получилось проверить цены, попробую позже.\n\n" + route_label(sub))
-        return
+        return f"⚠️ {short} — не удалось проверить, попробую позже"
 
     if not offers:
         if verbose:
             send(chat_id, route_label(sub) + "\n\n🤷 Пока билетов в базе нет. Слежу дальше 👀")
-        return
+        return f"🤷 {short} — билетов в базе пока нет"
     ticket = offers[0]
 
     price = int(round(ticket["price"]))
     last = sub["last_price"]
+    multi = "," in sub["origin"] or "," in sub["dest"]
+    where = f" ({ticket_route(sub, ticket, bold=False)})" if multi else ""
 
     if price <= sub["max_price"]:
         if last is None or price < last:
@@ -550,7 +606,7 @@ def process_sub(conn, sub, verbose=False):
             send(chat_id, route_label(sub) + f"\n\n✅ Дешевле всего: {ticket_route(sub, ticket)} — "
                  f"от <b>{money(price, sub_cur(sub))}</b>. Это ниже лимита, я уже присылала этот билет."
                  + offers_block(sub, offers[1:]),
-                 inline([[("Купить билет", buy_link(ticket, sub_pax(sub)))]]))
+                 ticket_keyboard(sub, ticket))
     else:
         if last is not None:
             # цена снова поднялась выше лимита — если опустится, сообщим заново
@@ -558,6 +614,15 @@ def process_sub(conn, sub, verbose=False):
         if verbose:
             send(chat_id, route_label(sub) + "\n\n📈 Пока дороже лимита. Слежу дальше 👀"
                  + offers_block(sub, offers, "💵 Цены сейчас:"))
+        return f"📈 {short} — сейчас от {money(price, cur)}{where}, лимит {money(sub['max_price'], cur)}"
+    return f"✅ {short} — от {money(price, cur)}{where}, ниже лимита {money(sub['max_price'], cur)}"
+
+
+def short_label(sub):
+    arrow = "⇄" if sub["return_month"] else "→"
+    fl = flex_label(sub_flex(sub)) if len(sub["month"]) == 10 else ""
+    when = when_label(sub["month"]).replace(" (весь месяц)", "") + fl
+    return f"<b>{esc(sub['origin_name'])} {arrow} {esc(sub['dest_name'])}</b>, {when}"
 
 
 def notify(sub, offers, price, dropped_again=False):
@@ -581,20 +646,81 @@ def notify(sub, offers, price, dropped_again=False):
         lines.append(f"💵 <b>от {money(price, cur)}</b> (ваш лимит {money(sub['max_price'], cur)})")
     text = "\n".join(lines) + offers_block(sub, offers[1:])
     text += "\n\n<i>Цены из базы Aviasales, при покупке могут немного отличаться.</i>"
-    send(sub["chat_id"], text, inline([[("Купить билет", buy_link(ticket, sub_pax(sub)))]]))
+    text += "\n\n🔎 Сравните цену на других сайтах — кнопки ниже откроют тот же рейс и дату."
+    send(sub["chat_id"], text, ticket_keyboard(sub, ticket))
+
+
+REPORT_MODES = {
+    "each": "после каждой проверки (каждые 30 мин)",
+    "daily": "раз в день, в 10:00",
+    "off": "только когда нашёлся билет дешевле лимита",
+}
+
+
+def local_now():
+    """Время пользователя (Турция, UTC+3), можно поменять переменной TZ_OFFSET."""
+    try:
+        offset = float(CFG.get("TZ_OFFSET") or os.environ.get("TZ_OFFSET") or 3)
+    except ValueError:
+        offset = 3
+    return time.gmtime(time.time() + offset * 3600)
+
+
+def get_report_mode(conn, chat_id):
+    row = conn.execute("SELECT report FROM user_settings WHERE chat_id = ?", (chat_id,)).fetchone()
+    return row["report"] if row and row["report"] in REPORT_MODES else "daily"
+
+
+def set_report_mode(chat_id, mode):
+    with db() as conn:
+        conn.execute("INSERT INTO user_settings (chat_id, report) VALUES (?, ?) "
+                     "ON CONFLICT(chat_id) DO UPDATE SET report = excluded.report", (chat_id, mode))
+
+
+def send_report(conn, chat_id, lines, title):
+    now = local_now()
+    text = f"{title} ({time.strftime('%d.%m %H:%M', now)})\n\n" + "\n".join(f"• {l}" for l in lines)
+    text += "\n\n<i>Как только билет станет дешевле лимита — пришлю отдельное уведомление.</i>"
+    send(chat_id, text)
 
 
 def run_all_checks():
     log.info("Плановая проверка цен…")
+    reports = {}
     with db() as conn:
-        subs = conn.execute("SELECT * FROM subs").fetchall()
+        subs = conn.execute("SELECT * FROM subs ORDER BY id").fetchall()
         for sub in subs:
             try:
-                process_sub(conn, sub)
+                line = process_sub(conn, sub)
+                if line:
+                    reports.setdefault(sub["chat_id"], []).append(line)
             except Exception:
                 log.exception("Сбой при проверке подписки %s", sub["id"])
             conn.commit()
             time.sleep(0.5)
+
+        now = local_now()
+        today = time.strftime("%Y-%m-%d", now)
+        try:
+            report_hour = int(CFG.get("REPORT_HOUR") or 10)
+        except ValueError:
+            report_hour = 10
+        for chat_id, lines in reports.items():
+            mode = get_report_mode(conn, chat_id)
+            try:
+                if mode == "each":
+                    send_report(conn, chat_id, lines, "📊 Отчёт о проверке цен")
+                elif mode == "daily" and now.tm_hour >= report_hour:
+                    row = conn.execute("SELECT last_daily FROM user_settings WHERE chat_id = ?",
+                                       (chat_id,)).fetchone()
+                    if not row or row["last_daily"] != today:
+                        send_report(conn, chat_id, lines, "📊 Ежедневный отчёт")
+                        conn.execute("INSERT INTO user_settings (chat_id, report, last_daily) VALUES (?, 'daily', ?) "
+                                     "ON CONFLICT(chat_id) DO UPDATE SET last_daily = excluded.last_daily",
+                                     (chat_id, today))
+                        conn.commit()
+            except Exception:
+                log.exception("Сбой при отправке отчёта %s", chat_id)
     log.info("Проверено подписок: %s", len(subs))
 
 
@@ -793,7 +919,8 @@ def check_now(chat_id):
 HELP = (f"Я слежу за ценами на авиабилеты и пишу, когда билет становится дешевле вашего лимита.\n\n"
         f"«{BTN_ADD}» — задать направление, месяц и цену\n"
         f"«{BTN_LIST}» — посмотреть или удалить подписки\n"
-        f"«{BTN_CHECK}» — узнать текущие цены прямо сейчас")
+        f"«{BTN_CHECK}» — узнать текущие цены прямо сейчас\n"
+        f"«{BTN_REPORT}» — как часто присылать отчёт о ценах")
 
 
 def handle_message(msg):
@@ -827,6 +954,15 @@ def handle_message(msg):
         STATE.pop(chat_id, None)
         check_now(chat_id)
         return
+    if text in (BTN_REPORT, "/report"):
+        STATE.pop(chat_id, None)
+        with db() as conn:
+            mode = get_report_mode(conn, chat_id)
+        rows = [[(("✅ " if m == mode else "") + label.capitalize(), f"rep:{m}")] for m, label in REPORT_MODES.items()]
+        send(chat_id, "📊 <b>Как часто присылать отчёт о ценах?</b>\n"
+                      "В отчёте — текущая минимальная цена по каждой подписке, даже если она выше лимита.",
+             inline(rows))
+        return
 
     state = STATE.get(chat_id)
     step = state and state["step"]
@@ -857,6 +993,14 @@ def handle_callback(cq):
     chat_id = (message.get("chat") or {}).get("id")
     data = cq.get("data") or ""
     if chat_id is None or not is_allowed(chat_id):
+        return
+
+    if data.startswith("rep:"):
+        mode = data[4:]
+        if mode in REPORT_MODES:
+            set_report_mode(chat_id, mode)
+            tg("editMessageText", chat_id=chat_id, message_id=message["message_id"], parse_mode="HTML",
+               text=f"📊 Отчёты: <b>{REPORT_MODES[mode]}</b>")
         return
 
     if data.startswith("del:"):
@@ -970,6 +1114,7 @@ def main():
         {"command": "list", "description": "Мои подписки"},
         {"command": "check", "description": "Проверить цены сейчас"},
         {"command": "cancel", "description": "Отменить"},
+        {"command": "report", "description": "Настроить отчёты"},
         {"command": "myid", "description": "Мой ID"},
     ])
     log.info("Бот @%s запущен. Остановить: Ctrl+C", me.get("username"))
