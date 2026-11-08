@@ -256,6 +256,53 @@ def inline(rows):
 # ---------------------------------------------------------------- Travelpayouts
 
 _AIRLINES = {}
+_CITIES = {}   # код -> {"name", "lat", "lon", "fly"}
+
+
+def load_cities():
+    """Справочник городов Travelpayouts (координаты и русские названия). Грузится один раз."""
+    if _CITIES:
+        return _CITIES
+    try:
+        for c in http_get_json("https://api.travelpayouts.com/data/ru/cities.json"):
+            coords = c.get("coordinates") or {}
+            code = c.get("code")
+            if not code:
+                continue
+            _CITIES[code] = {
+                "name": c.get("name") or (c.get("name_translations") or {}).get("en") or code,
+                "lat": coords.get("lat") or 0,
+                "lon": coords.get("lon") or 0,
+                "fly": c.get("has_flightable_airport", True),
+            }
+    except Exception as e:
+        log.warning("Не удалось загрузить список городов: %s", e)
+    return _CITIES
+
+
+def city_name(code):
+    return load_cities().get(code, {}).get("name", code)
+
+
+def distance_km(a, b):
+    import math
+    lat1, lon1, lat2, lon2 = map(math.radians, (a["lat"], a["lon"], b["lat"], b["lon"]))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 6371 * 2 * math.asin(math.sqrt(h))
+
+
+def nearby_cities(codes, radius_km):
+    """Города с аэропортами в радиусе radius_km от любого из выбранных. [(код, название, км)]"""
+    cities = load_cities()
+    centers = [cities[c] for c in codes if c in cities and (cities[c]["lat"] or cities[c]["lon"])]
+    found = {}
+    for code, info in cities.items():
+        if code in codes or not info["fly"] or not (info["lat"] or info["lon"]):
+            continue
+        dist = min((distance_km(center, info) for center in centers), default=None)
+        if dist is not None and dist <= radius_km:
+            found[code] = (code, info["name"], int(dist))
+    return sorted(found.values(), key=lambda x: x[2])
 
 
 def airline_name(code):
@@ -333,16 +380,17 @@ def in_window(iso, window):
 def _fetch(origin, dest, sub, dep_value, ret_value, filtering):
     params = {
         "origin": origin,
-        "destination": dest,
         "departure_at": dep_value,
         "one_way": "false" if ret_value else "true",
         "direct": "true" if sub["direct"] else "false",
         "sorting": "price",
-        "unique": "false",
+        "unique": "false" if dest else "true",
         "limit": 1000 if filtering else 30,
         "currency": sub_cur(sub),
         "token": CFG["TP_TOKEN"],
     }
+    if dest:
+        params["destination"] = dest
     if ret_value:
         params["return_at"] = ret_value
     try:
@@ -361,9 +409,12 @@ def _cheapest_route(origin, dest, sub):
     # direct=0 значит «можно с 1 пересадкой»: берём больше билетов и отсекаем 2+ пересадки
     filtering = bool(dep_win or ret_win) or not sub["direct"]
     tickets = []
+    api_dest = None if dest == ANYWHERE else dest
+    if api_dest is None:
+        filtering = True
     for dep in query_values(sub["month"], dep_win):
         for ret in (query_values(sub["return_month"], ret_win) if sub["return_month"] else [None]):
-            tickets += _fetch(origin, dest, sub, dep, ret, filtering)
+            tickets += _fetch(origin, api_dest, sub, dep, ret, filtering)
     tickets = [t for t in tickets
                if in_window(t.get("departure_at"), dep_win) and in_window(t.get("return_at"), ret_win)]
     if not sub["direct"]:
@@ -371,6 +422,19 @@ def _cheapest_route(origin, dest, sub):
                    if (t.get("transfers") or 0) <= 1 and (t.get("return_transfers") or 0) <= 1]
     if not tickets:
         return None
+    if dest == ANYWHERE:
+        # «куда угодно»: лучший билет по каждому городу назначения
+        best_by_dest = {}
+        for t in tickets:
+            d = t.get("destination")
+            if d and d != origin and (d not in best_by_dest or t["price"] < best_by_dest[d]["price"]):
+                best_by_dest[d] = t
+        result = []
+        for d, t in best_by_dest.items():
+            t = dict(t)
+            t["_origin"], t["_dest"] = origin, d
+            result.append(t)
+        return result
     best = dict(min(tickets, key=lambda t: t["price"]))
     best["_origin"], best["_dest"] = origin, dest
     return best
@@ -383,7 +447,9 @@ def route_offers(sub):
     for origin, dest in pairs:
         try:
             t = _cheapest_route(origin, dest, sub)
-            if t:
+            if isinstance(t, list):
+                found.extend(t)
+            elif t:
                 found.append(t)
         except PriceError as e:
             errors.append(str(e))
@@ -391,7 +457,16 @@ def route_offers(sub):
             time.sleep(0.3)
     if errors and len(errors) == len(pairs):
         raise PriceError("; ".join(errors[:3]))
+    if sub["dest"] == ANYWHERE:
+        best = {}
+        for t in found:
+            if t["_dest"] not in best or t["price"] < best[t["_dest"]]["price"]:
+                best[t["_dest"]] = t
+        found = list(best.values())
     return sorted(found, key=lambda t: t["price"])
+
+
+ANYWHERE = "ANY"
 
 
 def city_names(sub, field):
@@ -404,7 +479,7 @@ def city_names(sub, field):
 
 def ticket_route(sub, t, bold=True):
     o = city_names(sub, "origin").get(t["_origin"], t["_origin"])
-    d = city_names(sub, "dest").get(t["_dest"], t["_dest"])
+    d = city_names(sub, "dest").get(t["_dest"]) or city_name(t["_dest"])
     text = f"{esc(o)} {'⇄' if sub['return_month'] else '→'} {esc(d)}"
     return f"<b>{text}</b>" if bold else text
 
@@ -413,7 +488,7 @@ def offers_block(sub, offers, title="📊 Другие направления:")
     if not offers:
         return ""
     lines = ["", "", title]
-    for t in offers[:8]:
+    for t in offers[:12 if sub["dest"] == ANYWHERE else 8]:
         url = html.escape(buy_link(t, sub_pax(sub)), quote=True)
         when = day_label((t.get("departure_at") or "")[:10])
         if t.get("transfers"):
@@ -470,8 +545,8 @@ def compare_links(sub, ticket):
         trip += f"&rdate={ret}"
     links.append(("Trip.com", trip))
     # Яндекс: поиск Яндекса показывает блок цен Яндекс Путешествий
-    names_o = city_names(sub, "origin").get(o, o).split(" (")[0]
-    names_d = city_names(sub, "dest").get(d, d).split(" (")[0]
+    names_o = (city_names(sub, "origin").get(o) or city_name(o)).split(" (")[0]
+    names_d = (city_names(sub, "dest").get(d) or city_name(d)).split(" (")[0]
     when = day_label(dep)
     text = f"авиабилеты {names_o} {names_d} {when}" + (f" обратно {day_label(ret)}" if ret else "")
     links.append(("Яндекс Путешествия", "https://yandex.ru/search/?text=" + q(text)))
@@ -740,7 +815,7 @@ def start_add(chat_id):
     show_picker(chat_id, "origins")
 
 
-MAX_CITIES = 5
+MAX_CITIES = 10
 
 
 def picker(chat_id, which):
@@ -755,9 +830,10 @@ def picker(chat_id, which):
         extra = [c for c in codes if c not in dict(ORIGINS)]
     else:
         text = ("Шаг 2 из 9. <b>Куда летим?</b>\n"
-                f"Напишите город, например <i>Москва</i>. Можно добавить несколько (до {MAX_CITIES}).")
+                f"Напишите город, например <i>Москва</i>. Можно добавить несколько (до {MAX_CITIES}).\n"
+                "Или нажмите «🌍 Куда угодно» — я сам найду самые дешёвые направления.")
         rm, go = "dr", "go:d"
-        rows = []
+        rows = [] if codes else [[("🌍 Куда угодно", "any:1")]]
         extra = list(codes)
     rows += [[("❌ " + names.get(c, c), f"{rm}:{c}")] for c in extra]
     if codes:
@@ -812,7 +888,8 @@ def ask_day(chat_id):
 def ask_flex(chat_id):
     STATE[chat_id]["step"] = "flex"
     send(chat_id, "<b>Насколько гибкая дата?</b>\nЯ найду самый дешёвый день в этом диапазоне.",
-         inline([[("Только эта дата", "f:0")], [("± 2 дня", "f:2")], [("± 3 дня", "f:3")]]))
+         inline([[("Только эта дата", "f:0")], [("± 2 дня", "f:2"), ("± 3 дня", "f:3")],
+                 [("± 5 дней", "f:5"), ("± 7 дней", "f:7")]]))
 
 
 def ask_return_day(chat_id):
@@ -987,6 +1064,25 @@ def handle_message(msg):
         send(chat_id, HELP, MAIN_MENU)
 
 
+def ask_nearby(chat_id, which):
+    STATE[chat_id]["step"] = "nearby_" + which
+    side = "вылета" if which == "origins" else "прилёта"
+    send(chat_id, f"🧭 <b>Добавить аэропорты рядом с городами {side}?</b>\n"
+                  "Так найдётся больше вариантов: например, к Анталье добавятся Газипаша и Даламан.",
+         inline([[("Нет, только выбранные", "nb:0")],
+                 [("До 150 км", "nb:150"), ("До 300 км", "nb:300")]]))
+
+
+def finish_cities(chat_id):
+    state = STATE[chat_id]
+    n = state["names"]
+    state["origin"] = ",".join(state["origins"])
+    state["origin_name"] = " / ".join(n.get(c, c) for c in state["origins"])
+    state["dest"] = ",".join(state["dests"])
+    state["dest_name"] = " / ".join(n.get(c, c) for c in state["dests"])
+    ask_month(chat_id)
+
+
 def handle_callback(cq):
     tg("answerCallbackQuery", callback_query_id=cq["id"])
     message = cq.get("message") or {}
@@ -1039,15 +1135,38 @@ def handle_callback(cq):
             state["dests"].remove(value)
         show_picker(chat_id, "dests", mid)
     elif kind == "go" and value == "o" and step == "origin" and state["origins"]:
-        state["step"] = "dest"
-        show_picker(chat_id, "dests")
+        ask_nearby(chat_id, "origins")
     elif kind == "go" and value == "d" and step == "dest" and state["dests"]:
-        n = state["names"]
-        state["origin"] = ",".join(state["origins"])
-        state["origin_name"] = " / ".join(n.get(c, c) for c in state["origins"])
-        state["dest"] = ",".join(state["dests"])
-        state["dest_name"] = " / ".join(n.get(c, c) for c in state["dests"])
-        ask_month(chat_id)
+        if state["dests"] == [ANYWHERE]:
+            finish_cities(chat_id)
+        else:
+            ask_nearby(chat_id, "dests")
+    elif kind == "any" and step == "dest":
+        state["dests"] = [ANYWHERE]
+        state["names"][ANYWHERE] = "Куда угодно 🌍"
+        finish_cities(chat_id)
+    elif kind == "nb" and step in ("nearby_origins", "nearby_dests"):
+        which = step.split("_")[1]
+        radius = int(value) if value.isdigit() else 0
+        if radius:
+            added = []
+            for code, name, km in nearby_cities(state[which], radius):
+                other = state["dests"] if which == "origins" else state["origins"]
+                if len(state[which]) >= MAX_CITIES:
+                    break
+                if code not in state[which] and code not in other:
+                    state[which].append(code)
+                    state["names"][code] = name
+                    added.append(f"{name} ({km} км)")
+            if added:
+                send(chat_id, "🧭 Добавила аэропорты рядом: " + esc(", ".join(added)))
+            else:
+                send(chat_id, f"🧭 В радиусе {radius} км других аэропортов не нашла.")
+        if which == "origins":
+            state["step"] = "dest"
+            show_picker(chat_id, "dests")
+        else:
+            finish_cities(chat_id)
     elif kind == "m" and step == "month":
         state["month"] = value
         ask_day(chat_id)
@@ -1059,7 +1178,7 @@ def handle_callback(cq):
             state["month"] = value
             ask_flex(chat_id)
     elif kind == "f" and step == "flex":
-        state["flex"] = int(value) if value in ("0", "2", "3") else 0
+        state["flex"] = int(value) if value in ("0", "2", "3", "5", "7") else 0
         ask_trip_type(chat_id)
     elif kind == "t" and step == "trip":
         if value == "round":
