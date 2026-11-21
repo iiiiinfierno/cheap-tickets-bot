@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 # На Mac Python иногда не доверяет сертификатам (антивирус/VPN, нет сертификатов).
 # Если установлен пакет truststore, используем сертификаты системы.
@@ -103,10 +103,11 @@ BTN_ADD = "➕ Новая подписка"
 BTN_LIST = "📋 Мои подписки"
 BTN_CHECK = "🔎 Проверить сейчас"
 BTN_REPORT = "📊 Отчёты"
+BTN_ROUTE = "🧭 Построить маршрут"
 BTN_CANCEL = "❌ Отмена"
 
 MAIN_MENU = {
-    "keyboard": [[{"text": BTN_ADD}], [{"text": BTN_LIST}, {"text": BTN_CHECK}], [{"text": BTN_REPORT}]],
+    "keyboard": [[{"text": BTN_ADD}], [{"text": BTN_ROUTE}], [{"text": BTN_LIST}, {"text": BTN_CHECK}], [{"text": BTN_REPORT}]],
     "resize_keyboard": True,
 }
 
@@ -156,7 +157,7 @@ def is_past(value, flex=0):
     return value < current_ym()
 
 
-def days_keyboard(ym, prefix, min_day=1):
+def days_keyboard(ym, prefix, min_day=1, chat_id=None):
     """Календарь кнопками: 'Весь месяц' + дни месяца (прошедшие дни не показываем)."""
     import calendar
     y, m = map(int, ym.split("-"))
@@ -168,7 +169,7 @@ def days_keyboard(ym, prefix, min_day=1):
     rows = [[("📅 Весь месяц — самый дешёвый день", f"{prefix}:ALL")]]
     for i in range(0, len(days), 7):
         rows.append([(str(d), f"{prefix}:{y:04d}-{m:02d}-{d:02d}") for d in days[i:i + 7]])
-    return inline(rows)
+    return with_back(chat_id, rows) if chat_id is not None else inline(rows)
 
 
 def month_label(ym):
@@ -493,7 +494,7 @@ def offers_block(sub, offers, title="📊 Другие направления:")
         when = day_label((t.get("departure_at") or "")[:10])
         if t.get("transfers"):
             when += f", {transfers_label(t.get('transfers'))}"
-        lines.append(f"• {ticket_route(sub, t, bold=False)} — <a href=\"{url}\">{money(t['price'], sub_cur(sub))}</a>, {when}")
+        lines.append(f"• {ticket_route(sub, t, bold=False)} — <a href=\"{url}\">{money3(t['price'], sub_cur(sub))}</a>, {when}")
     return "\n".join(lines)
 
 
@@ -522,6 +523,62 @@ def money(amount, cur):
     if cur == "usd":
         return f"${n}"
     return f"{n} {'₺' if cur == 'try' else '₽'}"
+
+
+_RATES = {"t": 0, "rates": {}}   # курсы к доллару, обновляются раз в 6 часов
+
+
+def usd_rates():
+    """{'usd': 1, 'try': 34.1, 'rub': 92.5} — курсы за 1 доллар. Пусто, если не удалось загрузить."""
+    if time.time() - _RATES["t"] < 6 * 3600 and _RATES["rates"]:
+        return _RATES["rates"]
+    try:
+        data = http_get_json("https://open.er-api.com/v6/latest/USD")
+        r = data.get("rates") or {}
+        if r.get("TRY") and r.get("RUB"):
+            _RATES["rates"] = {"usd": 1.0, "try": float(r["TRY"]), "rub": float(r["RUB"])}
+            _RATES["t"] = time.time()
+    except Exception as e:
+        log.warning("Не удалось обновить курсы валют: %s", e)
+    return _RATES["rates"]
+
+
+def convert(amount, cur_from, cur_to):
+    rates = usd_rates()
+    if cur_from == cur_to:
+        return amount
+    if not rates:
+        return None
+    return amount / rates[cur_from] * rates[cur_to]
+
+
+def money3(amount, cur):
+    """«6 999 ₽ · ≈ $76 · ≈ 2 620 ₺» — сначала в валюте подписки, потом примерно в остальных."""
+    parts = [money(amount, cur)]
+    for other in ("rub", "usd", "try"):
+        if other == cur:
+            continue
+        value = convert(amount, cur, other)
+        if value is not None:
+            parts.append("≈ " + money(value, other))
+    return " · ".join(parts)
+
+
+def parse_limit(text):
+    """'100$' / '3 500 лир' / '8000₽' → (число, валюта). Без значка — доллары."""
+    t = text.lower().replace(",", ".")
+    digits = "".join(ch for ch in t if ch.isdigit() or ch == ".")
+    try:
+        value = int(float(digits))
+    except ValueError:
+        return None, None
+    if any(x in t for x in ("₺", "лир", "try", "tl")):
+        cur = "try"
+    elif any(x in t for x in ("₽", "руб", "rub", "р.", " р")) or t.rstrip().endswith("р"):
+        cur = "rub"
+    else:
+        cur = "usd"
+    return value, cur
 
 
 def pax_label(n):
@@ -636,7 +693,7 @@ def route_label(sub):
     text += "\n🔁 только прямые" if sub["direct"] else "\n🔁 прямые или с 1 пересадкой"
     pax = sub_pax(sub)
     text += f"\n👥 {pax_label(pax)}"
-    text += f"\n💵 лимит: {money(sub['max_price'], sub_cur(sub))}" + (" за человека" if pax > 1 else "")
+    text += f"\n💵 лимит: {money3(sub['max_price'], sub_cur(sub))}" + (" за человека" if pax > 1 else "")
     return text
 
 
@@ -679,7 +736,7 @@ def process_sub(conn, sub, verbose=False):
             notify(sub, offers, price, dropped_again=last is not None)
         elif verbose:
             send(chat_id, route_label(sub) + f"\n\n✅ Дешевле всего: {ticket_route(sub, ticket)} — "
-                 f"от <b>{money(price, sub_cur(sub))}</b>. Это ниже лимита, я уже присылала этот билет."
+                 f"от <b>{money3(price, sub_cur(sub))}</b>. Это ниже лимита, я уже присылала этот билет."
                  + offers_block(sub, offers[1:]),
                  ticket_keyboard(sub, ticket))
     else:
@@ -689,8 +746,8 @@ def process_sub(conn, sub, verbose=False):
         if verbose:
             send(chat_id, route_label(sub) + "\n\n📈 Пока дороже лимита. Слежу дальше 👀"
                  + offers_block(sub, offers, "💵 Цены сейчас:"))
-        return f"📈 {short} — сейчас от {money(price, cur)}{where}, лимит {money(sub['max_price'], cur)}"
-    return f"✅ {short} — от {money(price, cur)}{where}, ниже лимита {money(sub['max_price'], cur)}"
+        return f"📈 {short} — сейчас от {money3(price, cur)}{where}, лимит {money(sub['max_price'], cur)}"
+    return f"✅ {short} — от {money3(price, cur)}{where}, ниже лимита {money(sub['max_price'], cur)}"
 
 
 def short_label(sub):
@@ -715,10 +772,12 @@ def notify(sub, offers, price, dropped_again=False):
     pax = sub_pax(sub)
     cur = sub_cur(sub)
     if pax > 1:
-        lines.append(f"💵 <b>от {money(price, cur)}</b> за человека (лимит {money(sub['max_price'], cur)})")
-        lines.append(f"👥 ≈ <b>{money(price * pax, cur)}</b> за {pax_label(pax)}")
+        lines.append(f"💵 <b>от {money3(price, cur)}</b> за человека")
+        lines.append(f"👥 за {pax_label(pax)}: <b>{money3(price * pax, cur)}</b>")
+        lines.append(f"🎯 ваш лимит: {money(sub['max_price'], cur)} за человека")
     else:
-        lines.append(f"💵 <b>от {money(price, cur)}</b> (ваш лимит {money(sub['max_price'], cur)})")
+        lines.append(f"💵 <b>от {money3(price, cur)}</b>")
+        lines.append(f"🎯 ваш лимит: {money(sub['max_price'], cur)}")
     text = "\n".join(lines) + offers_block(sub, offers[1:])
     text += "\n\n<i>Цены из базы Aviasales, при покупке могут немного отличаться.</i>"
     text += "\n\n🔎 Сравните цену на других сайтах — кнопки ниже откроют тот же рейс и дату."
@@ -799,6 +858,281 @@ def run_all_checks():
     log.info("Проверено подписок: %s", len(subs))
 
 
+# ---------------------------------------------------------------- маршруты с пересадками
+
+# Крупные города, через которые часто выходит дешевле (бот проверяет пересадку в каждом)
+HUBS = ["IST", "MOW", "LED", "KZN", "SVX", "OVB", "KJA", "IKT", "KHV", "AER", "KRR", "MRV",
+        "UFA", "KUF", "ALA", "NQZ", "TAS", "FRU", "EVN", "TBS", "BAK", "DXB", "SEL", "BJS", "SHA"]
+ROUTE_CUR = "rub"
+MIN_CONNECT_H = 4          # минимум на пересадку между отдельными билетами
+MIN_CONNECT_OTHER_AP_H = 6 # если прилёт и вылет из разных аэропортов города
+MAX_CONNECT_H = 36         # максимум (с ночёвкой)
+ROUTE_BUSY = set()
+
+
+def _dt(iso):
+    try:
+        d = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return None
+    return d if d.tzinfo else None  # без часового пояса время сравнивать нельзя
+
+
+def _arrival(t):
+    dep = _dt(t.get("departure_at"))
+    minutes = t.get("duration_to") or t.get("duration")
+    if not dep or not minutes:
+        return None
+    return dep + timedelta(minutes=int(minutes))
+
+
+def _hm(hours_float):
+    m = int(round(hours_float * 60))
+    d, m = divmod(m, 24 * 60)
+    h, m = divmod(m, 60)
+    parts = []
+    if d:
+        parts.append(f"{d} д")
+    if h:
+        parts.append(f"{h} ч")
+    if m and not d:
+        parts.append(f"{m} мин")
+    return " ".join(parts) or "0 мин"
+
+
+def _route_fetch(origin, dest, values, window):
+    fake_sub = {"direct": 0, "currency": ROUTE_CUR}
+    found = []
+    for v in values:
+        try:
+            found += _fetch(origin, dest, fake_sub, v, None, True)
+        except PriceError as e:
+            log.info("Маршрут %s→%s: %s", origin, dest, e)
+        time.sleep(0.25)
+    found = [t for t in found if (t.get("transfers") or 0) <= 1]
+    if window:
+        found = [t for t in found if in_window(t.get("departure_at"), window)]
+    for t in found:
+        t["_origin"], t["_dest"] = origin, dest
+    return found
+
+
+def route_window(value, flex):
+    """Окно дат вылета: (первый, последний день)."""
+    import calendar
+    if len(value) == 10:
+        d = date.fromisoformat(value)
+        a, b = d - timedelta(days=flex), d + timedelta(days=flex)
+    else:
+        y, m = map(int, value.split("-"))
+        a, b = date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
+    return max(a, date.today()), b
+
+
+def _months_between(a, b):
+    out, d = [], date(a.year, a.month, 1)
+    while d <= b:
+        out.append(f"{d.year:04d}-{d.month:02d}")
+        d = date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+    return out
+
+
+def find_routes(origins, dest, value, flex, progress=None):
+    """Самые дешёвые варианты: один билет или два отдельных через пересадочный город."""
+    win1 = route_window(value, flex)
+    win2 = (win1[0], win1[1] + timedelta(days=2))
+    m1, m2 = _months_between(*win1), _months_between(*win2)
+    routes = []
+
+    # 1) готовый билет (пересадки внутри одного билета, до 1)
+    for o in origins:
+        for t in _route_fetch(o, dest, m1, win1):
+            routes.append({"total": t["price"], "legs": [t]})
+
+    # 2) два отдельных билета через пересадочный город
+    hubs = [h for h in HUBS if h not in origins and h != dest]
+    second = {}
+    for i, h in enumerate(hubs):
+        legs = _route_fetch(h, dest, m2, win2)
+        if legs:
+            second[h] = legs
+        if progress and i == len(hubs) // 2:
+            progress()
+    for h, legs2 in second.items():
+        for o in origins:
+            for t1 in _route_fetch(o, h, m1, win1):
+                arr = _arrival(t1)
+                best = None
+                for t2 in legs2:
+                    dep2 = _dt(t2.get("departure_at"))
+                    if arr and dep2:
+                        other_ap = (t1.get("destination_airport") and t2.get("origin_airport")
+                                    and t1["destination_airport"] != t2["origin_airport"])
+                        gap = (dep2 - arr).total_seconds() / 3600
+                        need = MIN_CONNECT_OTHER_AP_H if other_ap else MIN_CONNECT_H
+                        if not need <= gap <= MAX_CONNECT_H:
+                            continue
+                    elif not (t2.get("departure_at", "")[:10] > t1.get("departure_at", "")[:10]):
+                        continue  # нет времени прилёта — берём только вылет на следующий день и позже
+                    if best is None or t2["price"] < best["price"]:
+                        best = t2
+                if best:
+                    routes.append({"total": t1["price"] + best["price"], "legs": [t1, best], "hub": h})
+
+    # лучший вариант на каждый способ (прямой билет / через каждый город), от дешёвого
+    best_by_kind = {}
+    for r in routes:
+        key = r.get("hub") or "one"
+        if key not in best_by_kind or r["total"] < best_by_kind[key]["total"]:
+            best_by_kind[key] = r
+    return sorted(best_by_kind.values(), key=lambda r: r["total"])
+
+
+def _leg_line(t):
+    a = city_name(t["_origin"])
+    b = city_name(t["_dest"])
+    url = html.escape(buy_link(t), quote=True)
+    air = airline_name(t.get("airline"))
+    extra = f" · {esc(air)}" if air else ""
+    return (f"✈️ {esc(a)} → {esc(b)} — {day_label(t.get('departure_at'))}\n"
+            f"     {money(t['price'], ROUTE_CUR)} · {transfers_label(t.get('transfers'))}{extra} · "
+            f"<a href=\"{url}\">купить</a>")
+
+
+def route_text(i, r):
+    legs = r["legs"]
+    lines = [f"<b>{i}) {money3(r['total'], ROUTE_CUR)}</b>"]
+    if len(legs) == 1:
+        lines.append("🎫 Один билет — пересадку делает авиакомпания")
+    else:
+        lines.append(f"🔀 Пересадка: {esc(city_name(r['hub']))} — два отдельных билета")
+    lines.append(_leg_line(legs[0]))
+    if len(legs) == 2:
+        t1, t2 = legs
+        arr, dep2 = _arrival(t1), _dt(t2.get("departure_at"))
+        wait = f"⏳ Пересадка {_hm((dep2 - arr).total_seconds() / 3600)}" if arr and dep2 else "⏳ Пересадка: время уточните"
+        a1, a2 = t1.get("destination_airport"), t2.get("origin_airport")
+        if a1 and a2 and a1 != a2:
+            wait += f" · ⚠️ смена аэропорта: прилёт {a1}, вылет {a2}"
+        lines.append(wait)
+        lines.append(_leg_line(t2))
+    start, end = _dt(legs[0].get("departure_at")), _arrival(legs[-1])
+    if start and end:
+        lines.append(f"🕐 Весь путь ≈ {_hm((end - start).total_seconds() / 3600)}")
+    return "\n".join(lines)
+
+
+def run_route_search(chat_id, origins, dest, value, flex):
+    try:
+        names = " / ".join(city_name(o) for o in origins)
+        routes = find_routes(origins, dest, value, flex,
+                             progress=lambda: send(chat_id, "⏳ Проверила половину пересадочных городов…"))
+        title = (f"🧭 <b>{esc(names)} → {esc(city_name(dest))}</b>\n"
+                 f"📅 {when_label(value)}{flex_label(flex)}\n")
+        if not routes:
+            send(chat_id, title + "\nНе нашла билетов на эти даты 😔 Попробуйте другой месяц или гибкие даты.", MAIN_MENU)
+            return
+        body = "\n\n".join(route_text(i + 1, r) for i, r in enumerate(routes[:5]))
+        note = ("\n\n<i>Цены — за одного человека, по данным Aviasales, могут меняться. "
+                "Если билеты отдельные, при задержке первого рейса на второй никто не пересадит, "
+                "а багаж нужно получить и сдать заново — запас по времени уже заложен.</i>")
+        send(chat_id, title + "\n" + body + note, MAIN_MENU)
+    except Exception:
+        log.exception("Поиск маршрута")
+        send(chat_id, "⚠️ Что-то пошло не так при поиске. Попробуйте ещё раз через пару минут.", MAIN_MENU)
+    finally:
+        ROUTE_BUSY.discard(chat_id)
+
+
+def start_route(chat_id):
+    STATE[chat_id] = {"step": "rt_from", "mode": "route", "names": dict(ORIGINS)}
+    send(chat_id, "Строим маршрут 🧭", {"keyboard": [[{"text": BTN_CANCEL}]], "resize_keyboard": True})
+    rt_ask_from(chat_id)
+
+
+def rt_ask_from(chat_id, _arg=None):
+    push_step(chat_id, "rt_ask_from")
+    STATE[chat_id]["step"] = "rt_from"
+    rows = [[("Анталья + Газипаша", "rf:AYT,GZP")], [("Анталья", "rf:AYT"), ("Газипаша (Аланья)", "rf:GZP")]]
+    send(chat_id, "Шаг 1 из 4. <b>Откуда?</b>\nНажмите кнопку или напишите другой город.", with_back(chat_id, rows))
+
+
+def rt_ask_to(chat_id, _arg=None):
+    push_step(chat_id, "rt_ask_to")
+    STATE[chat_id]["step"] = "rt_to"
+    send(chat_id, "Шаг 2 из 4. <b>Куда?</b>\nНапишите город, например <i>Владивосток</i>.", with_back(chat_id, []))
+
+
+def rt_ask_month(chat_id, _arg=None):
+    push_step(chat_id, "rt_ask_month")
+    STATE[chat_id]["step"] = "rt_month"
+    months = months_from()
+    rows = [[(month_label(m), f"rm:{m}") for m in months[i:i + 3]] for i in range(0, 12, 3)]
+    send(chat_id, "Шаг 3 из 4. <b>В каком месяце едем?</b>", with_back(chat_id, rows))
+
+
+def rt_ask_day(chat_id, _arg=None):
+    push_step(chat_id, "rt_ask_day")
+    STATE[chat_id]["step"] = "rt_day"
+    send(chat_id, "Шаг 4 из 4. <b>Какого числа вылет?</b>\n«Весь месяц» — найду самый дешёвый день.",
+         days_keyboard(STATE[chat_id]["month"][:7], "rdy", chat_id=chat_id))
+
+
+def rt_ask_flex(chat_id, _arg=None):
+    push_step(chat_id, "rt_ask_flex")
+    STATE[chat_id]["step"] = "rt_flex"
+    send(chat_id, "<b>Насколько гибкая дата?</b>",
+         with_back(chat_id, [[("Только эта дата", "rfx:0")], [("± 2 дня", "rfx:2"), ("± 3 дня", "rfx:3")],
+                             [("± 5 дней", "rfx:5"), ("± 7 дней", "rfx:7")]]))
+
+
+def rt_launch(chat_id):
+    s = STATE.pop(chat_id)
+    if chat_id in ROUTE_BUSY:
+        send(chat_id, "Я ещё ищу предыдущий маршрут, подождите минутку 🙂", MAIN_MENU)
+        return
+    ROUTE_BUSY.add(chat_id)
+    send(chat_id, "🔎 Ищу самые дешёвые пути: один билет и варианты с пересадкой в "
+                  f"{len(HUBS)} крупных городах. Это займёт 1–2 минуты…")
+    import threading
+    threading.Thread(target=run_route_search, daemon=True,
+                     args=(chat_id, s["origins"], s["dest"], s["month"], s.get("flex", 0))).start()
+
+
+def route_callback(chat_id, kind, value, state):
+    step = state["step"]
+    if kind == "rf" and step == "rt_from":
+        codes = [c for c in value.split(",") if c]
+        state["origins"] = codes
+        rt_ask_to(chat_id)
+    elif kind == "rto" and step == "rt_to":
+        if value in state.get("origins", []):
+            send(chat_id, "Это тот же город, что и вылет 🙃 Выберите другой.")
+            return
+        state["dest"] = value
+        state.pop("options", None)
+        rt_ask_month(chat_id)
+    elif kind == "rfo" and step == "rt_from":
+        state["origins"] = [value]
+        state.pop("options", None)
+        rt_ask_to(chat_id)
+    elif kind == "rm" and step == "rt_month":
+        state["month"] = value
+        rt_ask_day(chat_id)
+    elif kind == "rdy" and step == "rt_day":
+        if value == "ALL":
+            state["flex"] = 0
+            rt_launch(chat_id)
+        else:
+            state["month"] = value
+            rt_ask_flex(chat_id)
+    elif kind == "rfx" and step == "rt_flex":
+        state["flex"] = int(value) if value in ("0", "2", "3", "5", "7") else 0
+        rt_launch(chat_id)
+    else:
+        send(chat_id, "Эта кнопка уже не активна — ответьте на последний вопрос.")
+
+
 # ---------------------------------------------------------------- диалог
 
 STATE = {}  # chat_id -> {"step": ..., ...}
@@ -816,20 +1150,51 @@ def start_add(chat_id):
 
 
 MAX_CITIES = 10
+BACK_BTN = ("⬅️ Назад", "back:1")
+
+
+def push_step(chat_id, name, arg=None):
+    """Запоминает шаг, чтобы к нему можно было вернуться кнопкой «Назад»."""
+    s = STATE[chat_id]
+    hist = s.setdefault("hist", [])
+    if s.pop("_back", False):
+        return
+    if not hist or hist[-1] != [name, arg]:
+        hist.append([name, arg])
+
+
+def with_back(chat_id, rows):
+    rows = list(rows)
+    if len(STATE.get(chat_id, {}).get("hist", [])) > 1:
+        rows.append([BACK_BTN])
+    return inline(rows)
+
+
+def go_back(chat_id):
+    s = STATE[chat_id]
+    hist = s.get("hist", [])
+    if len(hist) < 2:
+        send(chat_id, "Это первый шаг — назад некуда 🙂")
+        return
+    hist.pop()
+    name, arg = hist[-1]
+    s["_back"] = True
+    s.pop("options", None)
+    STEP_FUNCS[name](chat_id, arg)
 
 
 def picker(chat_id, which):
     s = STATE[chat_id]
     codes, names = s[which], s["names"]
     if which == "origins":
-        text = ("Шаг 1 из 9. <b>Откуда летим?</b>\n"
+        text = ("Шаг 1 из 8. <b>Откуда летим?</b>\n"
                 f"Можно выбрать несколько городов (до {MAX_CITIES}) — я найду, откуда дешевле.\n"
                 "Нажмите на аэропорт или напишите название другого города.")
         rm, go = "or", "go:o"
         rows = [[(("✅ " if c in codes else "") + n, f"ot:{c}")] for c, n in ORIGINS]
         extra = [c for c in codes if c not in dict(ORIGINS)]
     else:
-        text = ("Шаг 2 из 9. <b>Куда летим?</b>\n"
+        text = ("Шаг 2 из 8. <b>Куда летим?</b>\n"
                 f"Напишите город, например <i>Москва</i>. Можно добавить несколько (до {MAX_CITIES}).\n"
                 "Или нажмите «🌍 Куда угодно» — я сам найду самые дешёвые направления.")
         rm, go = "dr", "go:d"
@@ -839,10 +1204,15 @@ def picker(chat_id, which):
     if codes:
         text += "\n\nВыбрано: <b>" + esc(", ".join(names.get(c, c) for c in codes)) + "</b>"
         rows.append([("Готово ➡️", go)])
+    if len(s.get("hist", [])) > 1:
+        rows.append([BACK_BTN])
     return text, inline(rows) if rows else None
 
 
 def show_picker(chat_id, which, message_id=None):
+    if not message_id:
+        STATE[chat_id]["step"] = "origin" if which == "origins" else "dest"
+        push_step(chat_id, "picker", which)
     text, kb = picker(chat_id, which)
     if message_id:
         params = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML"}
@@ -871,58 +1241,67 @@ def add_city(chat_id, which, code, message_id):
     show_picker(chat_id, which)
 
 
-def ask_month(chat_id):
+def ask_month(chat_id, _arg=None):
+    push_step(chat_id, "ask_month")
     STATE[chat_id]["step"] = "month"
     months = months_from()
     rows = [[(month_label(m), f"m:{m}") for m in months[i:i + 3]] for i in range(0, 12, 3)]
-    send(chat_id, "Шаг 3 из 9. <b>В каком месяце вылет?</b>", inline(rows))
+    send(chat_id, "Шаг 3 из 8. <b>В каком месяце вылет?</b>", with_back(chat_id, rows))
 
 
-def ask_day(chat_id):
+def ask_day(chat_id, _arg=None):
+    push_step(chat_id, "ask_day")
     STATE[chat_id]["step"] = "day"
-    send(chat_id, "Шаг 4 из 9. <b>Какого числа вылет?</b>\n"
+    send(chat_id, "Шаг 4 из 8. <b>Какого числа вылет?</b>\n"
                   "Выберите день или «Весь месяц» — тогда я найду самый дешёвый день.",
-         days_keyboard(STATE[chat_id]["month"], "dd"))
+         days_keyboard(STATE[chat_id]["month"][:7], "dd", chat_id=chat_id))
 
 
-def ask_flex(chat_id):
+def ask_flex(chat_id, _arg=None):
+    push_step(chat_id, "ask_flex")
     STATE[chat_id]["step"] = "flex"
     send(chat_id, "<b>Насколько гибкая дата?</b>\nЯ найду самый дешёвый день в этом диапазоне.",
-         inline([[("Только эта дата", "f:0")], [("± 2 дня", "f:2"), ("± 3 дня", "f:3")],
+         with_back(chat_id, [[("Только эта дата", "f:0")], [("± 2 дня", "f:2"), ("± 3 дня", "f:3")],
                  [("± 5 дней", "f:5"), ("± 7 дней", "f:7")]]))
 
 
-def ask_return_day(chat_id):
+def ask_return_day(chat_id, _arg=None):
+    push_step(chat_id, "ask_return_day")
     s = STATE[chat_id]
     s["step"] = "rday"
     dep = s["month"]
-    min_day = int(dep[8:10]) if len(dep) == 10 and dep[:7] == s["return_month"] else 1
-    send(chat_id, "<b>Какого числа обратно?</b>", days_keyboard(s["return_month"], "rd", min_day))
+    ret_ym = s["return_month"][:7]
+    min_day = int(dep[8:10]) if len(dep) == 10 and dep[:7] == ret_ym else 1
+    send(chat_id, "<b>Какого числа обратно?</b>", days_keyboard(ret_ym, "rd", min_day, chat_id=chat_id))
 
 
-def ask_trip_type(chat_id):
+def ask_trip_type(chat_id, _arg=None):
+    push_step(chat_id, "ask_trip_type")
     STATE[chat_id]["step"] = "trip"
-    send(chat_id, "Шаг 5 из 9. <b>Какой билет нужен?</b>",
-         inline([[("В одну сторону", "t:one")], [("Туда и обратно", "t:round")]]))
+    send(chat_id, "Шаг 5 из 8. <b>Какой билет нужен?</b>",
+         with_back(chat_id, [[("В одну сторону", "t:one")], [("Туда и обратно", "t:round")]]))
 
 
-def ask_return_month(chat_id):
+def ask_return_month(chat_id, _arg=None):
+    push_step(chat_id, "ask_return_month")
     STATE[chat_id]["step"] = "return"
     months = months_from(STATE[chat_id]["month"][:7], 6)
     rows = [[(month_label(m), f"r:{m}") for m in months[i:i + 3]] for i in range(0, 6, 3)]
-    send(chat_id, "<b>В каком месяце обратно?</b>", inline(rows))
+    send(chat_id, "<b>В каком месяце обратно?</b>", with_back(chat_id, rows))
 
 
-def ask_direct(chat_id):
+def ask_direct(chat_id, _arg=None):
+    push_step(chat_id, "ask_direct")
     STATE[chat_id]["step"] = "direct"
-    send(chat_id, "Шаг 6 из 9. <b>Пересадки?</b>",
-         inline([[("✈️ Только прямые", "x:1")], [("🔁 Можно с 1 пересадкой", "x:0")]]))
+    send(chat_id, "Шаг 6 из 8. <b>Пересадки?</b>",
+         with_back(chat_id, [[("✈️ Только прямые", "x:1")], [("🔁 Можно с 1 пересадкой", "x:0")]]))
 
 
-def ask_pax(chat_id):
+def ask_pax(chat_id, _arg=None):
+    push_step(chat_id, "ask_pax")
     STATE[chat_id]["step"] = "pax"
     rows = [[(str(n), f"p:{n}") for n in range(1, 5)], [(str(n), f"p:{n}") for n in range(5, 9)]]
-    send(chat_id, "Шаг 7 из 9. <b>Сколько пассажиров?</b>", inline(rows))
+    send(chat_id, "Шаг 7 из 8. <b>Сколько пассажиров?</b>", with_back(chat_id, rows))
 
 
 def ask_currency(chat_id):
@@ -931,14 +1310,14 @@ def ask_currency(chat_id):
     send(chat_id, "Шаг 8 из 9. <b>В какой валюте показывать цены?</b>", inline(rows))
 
 
-def ask_price(chat_id):
+def ask_price(chat_id, _arg=None):
+    push_step(chat_id, "ask_price")
     STATE[chat_id]["step"] = "price"
     per = " за одного человека" if STATE[chat_id].get("passengers", 1) > 1 else ""
-    cur = STATE[chat_id].get("currency", "usd")
-    _, in_cur, example = CURRENCIES[cur]
-    send(chat_id, f"Шаг 9 из 9. <b>Максимальная цена {in_cur}{per}?</b>\n"
-                  f"Напишите число, например: <i>{example}</i>\n"
-                  "Пришлю уведомление, когда билет будет стоить столько или дешевле.")
+    send(chat_id, f"Шаг 8 из 8. <b>Максимальная цена{per}?</b>\n"
+                  "Напишите сумму в любой валюте, например: <i>100$</i>, <i>3500₺</i> или <i>8000₽</i>\n"
+                  "Без значка — считаю в долларах.\n"
+                  "Цены буду показывать сразу в рублях, долларах и лирах.", with_back(chat_id, []))
 
 
 def show_places(chat_id, term, prefix):
@@ -997,6 +1376,7 @@ HELP = (f"Я слежу за ценами на авиабилеты и пишу,
         f"«{BTN_ADD}» — задать направление, месяц и цену\n"
         f"«{BTN_LIST}» — посмотреть или удалить подписки\n"
         f"«{BTN_CHECK}» — узнать текущие цены прямо сейчас\n"
+        f"«{BTN_ROUTE}» — найти самый дешёвый путь с пересадками, например Аланья → Владивосток\n"
         f"«{BTN_REPORT}» — как часто присылать отчёт о ценах")
 
 
@@ -1023,6 +1403,9 @@ def handle_message(msg):
     if text in (BTN_ADD, "/add"):
         start_add(chat_id)
         return
+    if text in (BTN_ROUTE, "/route"):
+        start_route(chat_id)
+        return
     if text in (BTN_LIST, "/list"):
         STATE.pop(chat_id, None)
         show_list(chat_id)
@@ -1047,16 +1430,16 @@ def handle_message(msg):
         show_places(chat_id, text, "o+")
     elif step == "dest" and text:
         show_places(chat_id, text, "d+")
+    elif step == "rt_from" and text:
+        show_places(chat_id, text, "rfo")
+    elif step == "rt_to" and text:
+        show_places(chat_id, text, "rto")
     elif step == "price":
-        digits = "".join(ch for ch in text.replace(",", ".") if ch.isdigit() or ch == ".")
-        try:
-            value = int(float(digits))
-        except ValueError:
-            value = 0
-        if not 1 <= value <= 10_000_000:
-            _, in_cur, example = CURRENCIES[state.get("currency", "usd")]
-            send(chat_id, f"Напишите цену числом {in_cur}, например: <i>{example}</i>")
+        value, cur = parse_limit(text)
+        if not value or not 1 <= value <= 10_000_000:
+            send(chat_id, "Напишите сумму числом, например: <i>100$</i>, <i>3500₺</i> или <i>8000₽</i>")
             return
+        state["currency"] = cur
         save_sub(chat_id, value)
     elif state:
         send(chat_id, "Выберите вариант кнопкой выше 👆 или нажмите «Отмена».")
@@ -1065,12 +1448,33 @@ def handle_message(msg):
 
 
 def ask_nearby(chat_id, which):
+    push_step(chat_id, "ask_nearby", which)
     STATE[chat_id]["step"] = "nearby_" + which
     side = "вылета" if which == "origins" else "прилёта"
     send(chat_id, f"🧭 <b>Добавить аэропорты рядом с городами {side}?</b>\n"
                   "Так найдётся больше вариантов: например, к Анталье добавятся Газипаша и Даламан.",
-         inline([[("Нет, только выбранные", "nb:0")],
-                 [("До 150 км", "nb:150"), ("До 300 км", "nb:300")]]))
+         with_back(chat_id, [[("Нет, только выбранные", "nb:0")],
+                             [("До 150 км", "nb:150"), ("До 300 км", "nb:300")]]))
+
+
+STEP_FUNCS = {
+    "picker": lambda chat_id, which: show_picker(chat_id, which),
+    "ask_nearby": lambda chat_id, which: ask_nearby(chat_id, which),
+    "ask_month": lambda chat_id, a: ask_month(chat_id),
+    "ask_day": lambda chat_id, a: ask_day(chat_id),
+    "ask_flex": lambda chat_id, a: ask_flex(chat_id),
+    "ask_trip_type": lambda chat_id, a: ask_trip_type(chat_id),
+    "ask_return_month": lambda chat_id, a: ask_return_month(chat_id),
+    "ask_return_day": lambda chat_id, a: ask_return_day(chat_id),
+    "ask_direct": lambda chat_id, a: ask_direct(chat_id),
+    "ask_pax": lambda chat_id, a: ask_pax(chat_id),
+    "ask_price": lambda chat_id, a: ask_price(chat_id),
+    "rt_ask_from": lambda chat_id, a: rt_ask_from(chat_id),
+    "rt_ask_to": lambda chat_id, a: rt_ask_to(chat_id),
+    "rt_ask_month": lambda chat_id, a: rt_ask_month(chat_id),
+    "rt_ask_day": lambda chat_id, a: rt_ask_day(chat_id),
+    "rt_ask_flex": lambda chat_id, a: rt_ask_flex(chat_id),
+}
 
 
 def finish_cities(chat_id):
@@ -1113,6 +1517,12 @@ def handle_callback(cq):
         return
     kind, _, value = data.partition(":")
     step = state["step"]
+    if kind == "back":
+        go_back(chat_id)
+        return
+    if state.get("mode") == "route":
+        route_callback(chat_id, kind, value, state)
+        return
 
     mid = message.get("message_id")
     if kind in ("ot", "o+", "or") and step == "origin":
@@ -1169,6 +1579,7 @@ def handle_callback(cq):
             finish_cities(chat_id)
     elif kind == "m" and step == "month":
         state["month"] = value
+        state.pop("return_month", None)
         ask_day(chat_id)
     elif kind == "dd" and step == "day":
         if value == "ALL":
@@ -1198,7 +1609,7 @@ def handle_callback(cq):
         ask_pax(chat_id)
     elif kind == "p" and step == "pax":
         state["passengers"] = int(value) if value.isdigit() and 1 <= int(value) <= 9 else 1
-        ask_currency(chat_id)
+        ask_price(chat_id)
     elif kind == "c" and step == "currency":
         state["currency"] = value if value in CURRENCIES else "usd"
         ask_price(chat_id)
@@ -1230,6 +1641,7 @@ def main():
         sys.exit(1)
     tg("setMyCommands", commands=[
         {"command": "add", "description": "Новая подписка"},
+        {"command": "route", "description": "Построить маршрут с пересадками"},
         {"command": "list", "description": "Мои подписки"},
         {"command": "check", "description": "Проверить цены сейчас"},
         {"command": "cancel", "description": "Отменить"},
